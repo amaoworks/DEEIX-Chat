@@ -12,6 +12,7 @@ export type InternalMessagingEvent = {
   fromUserPublicID?: string;
   conversationPublicID?: string;
   message?: InternalMessagingMessage;
+  notification?: { senderName: string; allowed: boolean };
   users?: Array<{ publicID: string; online: boolean }>;
   detail?: {
     type?: string;

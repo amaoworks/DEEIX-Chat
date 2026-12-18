@@ -7,6 +7,7 @@ import (
 	"time"
 
 	domainmessaging "github.com/DEEIX-AI/DEEIX-Chat/backend/internal/domain/internalmessaging"
+	domainuser "github.com/DEEIX-AI/DEEIX-Chat/backend/internal/domain/user"
 	model "github.com/DEEIX-AI/DEEIX-Chat/backend/internal/infra/persistence/models"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -19,10 +20,40 @@ func newTestRepo(t *testing.T) *Repo {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.InternalMessagingMessage{}, &model.InternalMessagingConversation{}, &model.InternalMessagingIndexRepair{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.InternalMessagingMessage{}, &model.InternalMessagingConversation{}, &model.InternalMessagingIndexRepair{}); err != nil {
 		t.Fatal(err)
 	}
+	for id := uint(1); id <= 4; id++ {
+		name := fmt.Sprintf("user-%d", id)
+		if err := db.Create(&model.User{BaseModel: model.BaseModel{ID: id}, PublicID: name, Username: name, Status: domainuser.StatusActive}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	return NewRepo(db)
+}
+
+func TestConversationUnreadAndPaginationExcludeUnavailablePeers(t *testing.T) {
+	repo := newTestRepo(t)
+	ctx := context.Background()
+	for _, id := range []uint{2, 3, 4} {
+		_, err := repo.RecordMessage(ctx, domainmessaging.MessageIndex{MID: int64(id), SenderUserID: id, RecipientUserID: 1, Content: "hello", SentAt: time.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repo.db.Model(&model.User{}).Where("id = ?", 3).Update("status", domainuser.StatusSuspended).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.db.Delete(&model.User{}, 4).Error; err != nil {
+		t.Fatal(err)
+	}
+	states, total, unread, err := repo.ListConversations(ctx, 1, 0, 1)
+	if err != nil || len(states) != 1 || states[0].PeerUserID != 2 || total != 1 || unread != 1 {
+		t.Fatalf("visible states=%+v total=%d unread=%d err=%v", states, total, unread, err)
+	}
+	if unread, err := repo.TotalUnread(ctx, 1); err != nil || unread != 1 {
+		t.Fatalf("badge unread=%d err=%v", unread, err)
+	}
 }
 
 func TestRecordMessageMaintainsDurableUnreadAndRecentState(t *testing.T) {

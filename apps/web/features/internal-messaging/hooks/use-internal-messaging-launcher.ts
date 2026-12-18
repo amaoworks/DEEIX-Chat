@@ -87,6 +87,7 @@ export function useInternalMessagingLauncher() {
       if (
         event.type === "chat" &&
         user?.publicID &&
+        event.conversationPublicID &&
         event.fromUserPublicID &&
         event.fromUserPublicID !== user.publicID &&
         event.detail?.type !== "reaction"
@@ -96,17 +97,16 @@ export function useInternalMessagingLauncher() {
         );
         if (
           status?.browserNotifications &&
-          conversation &&
-          !conversation.muted &&
+          (event.notification?.allowed ?? Boolean(conversation && !conversation.muted)) &&
           document.visibilityState !== "visible" &&
           "Notification" in window &&
           Notification.permission === "granted" &&
           window.localStorage.getItem(`${NOTIFICATION_STORAGE_PREFIX}:${user.publicID}`) === "true"
         ) {
           new Notification(
-            conversation.user.displayName || conversation.user.username || t("title"),
+            event.notification?.senderName || conversation?.user.displayName || conversation?.user.username || t("title"),
             {
-              tag: `internal-messaging:${user.publicID}:${conversation.user.publicID}`,
+              tag: `internal-messaging:${user.publicID}:${event.conversationPublicID}`,
               body:
                 event.detail?.content_type === "vocechat/file"
                   ? t("notifications.file")

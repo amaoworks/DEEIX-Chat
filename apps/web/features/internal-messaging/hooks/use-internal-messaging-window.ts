@@ -14,6 +14,8 @@ import {
 } from "@/features/internal-messaging/model/conversation-cache";
 import {
   applySelectedConversationLiveEvent,
+  type HistoryUpdate,
+  mergeHistoryUpdates,
   mergeMessages,
 } from "@/features/internal-messaging/model/live-event-merge";
 import { loadUserPages } from "@/features/internal-messaging/model/user-pages";
@@ -132,6 +134,7 @@ export function useInternalMessagingWindow({
   const messageRequestRef = React.useRef<{
     sequence: number;
     controller: AbortController | null;
+    updates?: Map<number, HistoryUpdate<InternalMessagingMessage>>;
   }>({ sequence: 0, controller: null });
   const conversationRefreshTimerRef = React.useRef<number | null>(null);
   const conversationRefreshQueuedRef = React.useRef(false);
@@ -294,6 +297,7 @@ export function useInternalMessagingWindow({
     (peerID, message) => {
       messageCacheRef.current.delete(peerID);
       if (selectedRef.current?.publicID === peerID) {
+        recordHistoryUpdate(message, !message.editedAt);
         if (windowOpenRef.current) {
           pendingMessageScrollRef.current = { mode: "bottom", behavior: "smooth" };
         } else {
@@ -377,7 +381,8 @@ export function useInternalMessagingWindow({
       messageRequestRef.current.controller?.abort();
       const controller = new AbortController();
       const sequence = messageRequestRef.current.sequence + 1;
-      messageRequestRef.current = { sequence, controller };
+      const updates = messageRequestRef.current.updates ?? new Map<number, HistoryUpdate<InternalMessagingMessage>>();
+      messageRequestRef.current = { sequence, controller, updates };
       setLoadingMessages(!before);
       setLoadingOlderMessages(Boolean(before));
       if (before) setActionError("");
@@ -416,7 +421,7 @@ export function useInternalMessagingWindow({
             if (nextMID > previousMID) setNewMessagesBelow(true);
           }
         }
-        const merged = before ? mergeMessages(next, previous) : next;
+        const merged = mergeHistoryUpdates(next, before ? previous : [], updates.values());
         if (!before) {
           reconnectHistoryRef.current = false;
           historyRequiredRef.current = false;
@@ -435,7 +440,7 @@ export function useInternalMessagingWindow({
         else setMessageError(t("errors.history"));
       } finally {
         if (sequence === messageRequestRef.current.sequence) {
-          messageRequestRef.current.controller = null;
+          messageRequestRef.current = { sequence, controller: null };
           setLoadingMessages(false);
           setLoadingOlderMessages(false);
         }
@@ -443,6 +448,14 @@ export function useInternalMessagingWindow({
     },
     [accessToken, t],
   );
+
+  function recordHistoryUpdate(message: InternalMessagingMessage, includeIfMissing: boolean) {
+    const updates = messageRequestRef.current.updates;
+    if (!updates) return;
+    const previous = updates.get(message.id);
+    if (previous?.message.deleted) return;
+    updates.set(message.id, { message, includeIfMissing: includeIfMissing || Boolean(previous?.includeIfMissing) });
+  }
 
   const prefetchMessages = React.useCallback(
     (recipient: InternalMessagingUser) => {
@@ -590,6 +603,7 @@ export function useInternalMessagingWindow({
           incoming: canonical,
           reaction,
         });
+        recordHistoryUpdate(canonical, decision.mergedAsTail);
         if (decision.mergedAsTail) {
           if (open && nearMessageBottomRef.current && !reconnectHistoryRef.current) {
             pendingMessageScrollRef.current = { mode: "bottom", behavior: "auto" };
@@ -597,15 +611,13 @@ export function useInternalMessagingWindow({
             setNewMessagesBelow(true);
           }
         }
-        if (decision.changed) {
-          setMessages((current) =>
-            applySelectedConversationLiveEvent({
-              loaded: current,
-              incoming: canonical,
-              reaction,
-            }).messages,
-          );
-        }
+        setMessages((current) =>
+          applySelectedConversationLiveEvent({
+            loaded: current,
+            incoming: canonical,
+            reaction,
+          }).messages,
+        );
       }
     } else {
       // Older servers or a transient indexing failure may omit canonical data.
@@ -631,12 +643,8 @@ export function useInternalMessagingWindow({
     const previousConversation = conversations.find(
       (item) => item.user.publicID === peerPublicID,
     );
-    // A missing durable preference is treated as muted. This avoids leaking a
-    // notification for the first event of an unknown/muted conversation while
-    // the already-debounced conversation refresh catches up.
-    if (!previousConversation || previousConversation.muted) return;
-    const sender =
-      previousConversation.user || users.find((item) => item.publicID === peerPublicID);
+    if (!(event.notification?.allowed ?? Boolean(previousConversation && !previousConversation.muted))) return;
+    const sender = previousConversation?.user;
     if (
       browserNotificationsAllowed &&
       notificationsEnabled &&
@@ -644,7 +652,7 @@ export function useInternalMessagingWindow({
       "Notification" in window &&
       Notification.permission === "granted"
     ) {
-      new Notification(sender ? displayName(sender) : t("title"), {
+      new Notification(event.notification?.senderName || (sender ? displayName(sender) : t("title")), {
         tag: `internal-messaging:${user?.publicID}:${peerPublicID}`,
         body:
           event.detail?.content_type === "vocechat/file"
@@ -847,6 +855,7 @@ export function useInternalMessagingWindow({
     try {
       await deleteInternalMessagingMessage(accessToken, message.id);
       if (selectedRef.current?.publicID !== recipientPublicID) return;
+      recordHistoryUpdate({ ...message, content: "", file: undefined, deleted: true }, false);
       setMessages((items) =>
         mergeMessages(
           items.map((item) =>

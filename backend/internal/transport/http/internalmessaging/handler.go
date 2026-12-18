@@ -416,6 +416,10 @@ func (h *Handler) enrichEventLine(ctx context.Context, actorID uint, line string
 	var header struct {
 		Type    string `json:"type"`
 		FromUID int64  `json:"from_uid"`
+		MID     int64  `json:"mid"`
+		Detail  struct {
+			Type string `json:"type"`
+		} `json:"detail"`
 	}
 	if json.Unmarshal([]byte(raw), &header) != nil {
 		return line
@@ -431,6 +435,12 @@ func (h *Handler) enrichEventLine(ctx context.Context, actorID uint, line string
 		return line
 	}
 	publicID, err := h.service.ProcessEvent(ctx, raw)
+	// Advance past an unavailable participant without forwarding their payload.
+	// Other processing errors still close the stream so the event can be retried.
+	skipped := "data: {\"type\":\"cursor\",\"mid\":" + strconv.FormatInt(header.MID, 10) + "}\n"
+	if errors.Is(err, app.ErrEventParticipantUnavailable) {
+		return skipped
+	}
 	if err != nil || publicID == "" {
 		return ""
 	}
@@ -445,12 +455,21 @@ func (h *Handler) enrichEventLine(ctx context.Context, actorID uint, line string
 	payload["fromUserPublicID"] = publicIDJSON
 	sanitizeEventForBrowser(payload)
 	if mid := canonicalEventMID(payload); mid > 0 {
-		if message, conversationPublicID, messageErr := h.service.EventMessage(ctx, actorID, mid); messageErr == nil {
-			if encodedMessage, marshalErr := json.Marshal(toMessageResponse(message)); marshalErr == nil {
+		event, messageErr := h.service.EventMessage(ctx, actorID, mid, header.Detail.Type == "normal" || header.Detail.Type == "reply")
+		if errors.Is(messageErr, app.ErrEventParticipantUnavailable) {
+			return skipped
+		}
+		if messageErr == nil {
+			if encodedMessage, marshalErr := json.Marshal(toMessageResponse(event.Message)); marshalErr == nil {
 				payload["message"] = encodedMessage
 			}
-			if encodedConversation, marshalErr := json.Marshal(conversationPublicID); marshalErr == nil {
+			if encodedConversation, marshalErr := json.Marshal(event.PeerPublicID); marshalErr == nil {
 				payload["conversationPublicID"] = encodedConversation
+			}
+			if event.Notification != nil {
+				if encoded, marshalErr := json.Marshal(event.Notification); marshalErr == nil {
+					payload["notification"] = encoded
+				}
 			}
 		}
 	}

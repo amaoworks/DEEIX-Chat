@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applySelectedConversationLiveEvent } from "./live-event-merge.ts";
+import { applySelectedConversationLiveEvent, mergeHistoryUpdates } from "./live-event-merge.ts";
 import { messageRowContainmentStyle } from "./message-row-visibility.ts";
 
 function msg(id, extra = {}) {
@@ -93,4 +93,20 @@ test("message rows disable content-visibility during older-history prepend/prese
     }),
     undefined,
   );
+});
+
+test("a delayed history page keeps live arrivals and applies reactions to returned rows", () => {
+  const page = [msg(5), msg(6), msg(7, { deleted: true })];
+  const updates = [
+    { message: msg(4, { deleted: true }), includeIfMissing: false },
+    { message: msg(5, { deleted: true, content: "" }), includeIfMissing: false },
+    { message: msg(6, { editedAt: "2026-12-18T07:09:23Z", content: "new edit" }), includeIfMissing: false },
+    { message: msg(7, { content: "old replay" }), includeIfMissing: true },
+    { message: msg(8), includeIfMissing: true },
+  ];
+  const merged = mergeHistoryUpdates(page, [], updates);
+  assert.deepEqual(merged.map((item) => item.id), [5, 6, 7, 8]);
+  assert.equal(merged[0].deleted, true);
+  assert.equal(merged[1].content, "new edit");
+  assert.equal(merged[2].deleted, true);
 });

@@ -20,6 +20,7 @@ import (
 
 type failingIndexStore struct {
 	*repo.Repo
+	db         *gorm.DB
 	failIndex  bool
 	failIntent bool
 }
@@ -52,7 +53,8 @@ func repairFixture(t *testing.T) (*failingIndexStore, fakeUsers, *fakeVoce) {
 		1: {ID: 1, PublicID: "actor", Username: "actor", Status: domainuser.StatusActive},
 		2: {ID: 2, PublicID: "target", Username: "target", Status: domainuser.StatusActive},
 	}}
-	return &failingIndexStore{Repo: repo.NewRepo(db)}, users, &fakeVoce{}
+	seedMessagingUsers(t, db, users)
+	return &failingIndexStore{Repo: repo.NewRepo(db), db: db}, users, &fakeVoce{}
 }
 
 func repairMessage(mid int64) voce.Message {
@@ -173,6 +175,7 @@ func TestConversationDirectoryBatchesPeerLookup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	seedMessagingUsers(t, store.db, users)
 	counted := &countedUsers{fakeUsers: users}
 	service := NewService(true, counted, store, upstream)
 	first, err := service.ListConversations(ctx, 1, 1, 50)

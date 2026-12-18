@@ -2,11 +2,14 @@ package internalmessaging
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
 	domainmessaging "github.com/DEEIX-AI/DEEIX-Chat/backend/internal/domain/internalmessaging"
+	domainuser "github.com/DEEIX-AI/DEEIX-Chat/backend/internal/domain/user"
 	model "github.com/DEEIX-AI/DEEIX-Chat/backend/internal/infra/persistence/models"
+	"github.com/DEEIX-AI/DEEIX-Chat/backend/internal/repository"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -31,6 +34,9 @@ func (r *Repo) FindByUserID(ctx context.Context, userID uint) (*domainmessaging.
 func (r *Repo) FindByVoceUID(ctx context.Context, voceUID int64) (*domainmessaging.Binding, error) {
 	var item model.InternalMessagingBinding
 	if err := r.db.WithContext(ctx).Where("voce_uid = ?", voceUID).First(&item).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, repository.ErrNotFound
+		}
 		return nil, err
 	}
 	return &domainmessaging.Binding{UserID: item.UserID, UserPublicID: item.UserPublicID, VoceUID: item.VoceUID, SyncedName: item.SyncedName, SyncedAt: item.SyncedAt}, nil
@@ -128,7 +134,7 @@ func (r *Repo) advanceConversation(tx *gorm.DB, userID, peerUserID uint, mid int
 
 func (r *Repo) ListConversations(ctx context.Context, userID uint, offset, limit int) ([]domainmessaging.ConversationState, int64, int64, error) {
 	var total int64
-	if err := r.db.WithContext(ctx).Model(&model.InternalMessagingConversation{}).Where("user_id = ?", userID).Count(&total).Error; err != nil {
+	if err := r.visibleConversations(ctx, userID).Count(&total).Error; err != nil {
 		return nil, 0, 0, err
 	}
 	totalUnread, err := r.TotalUnread(ctx, userID)
@@ -136,7 +142,7 @@ func (r *Repo) ListConversations(ctx context.Context, userID uint, offset, limit
 		return nil, 0, 0, err
 	}
 	var rows []model.InternalMessagingConversation
-	if err := r.db.WithContext(ctx).Where("user_id = ?", userID).
+	if err := r.visibleConversations(ctx, userID).
 		Order("pinned DESC").Order("last_message_at DESC").Order("last_message_mid DESC").
 		Offset(offset).Limit(limit).Find(&rows).Error; err != nil {
 		return nil, 0, 0, err
@@ -150,10 +156,16 @@ func (r *Repo) ListConversations(ctx context.Context, userID uint, offset, limit
 
 func (r *Repo) TotalUnread(ctx context.Context, userID uint) (int64, error) {
 	var total int64
-	err := r.db.WithContext(ctx).Model(&model.InternalMessagingConversation{}).
-		Where("user_id = ?", userID).
+	err := r.visibleConversations(ctx, userID).
 		Select("COALESCE(SUM(unread_count), 0)").Scan(&total).Error
 	return total, err
+}
+
+func (r *Repo) visibleConversations(ctx context.Context, userID uint) *gorm.DB {
+	db := r.db.WithContext(ctx)
+	activePeers := db.Model(&model.User{}).Select("id").Where("status = ?", domainuser.StatusActive)
+	return db.Model(&model.InternalMessagingConversation{}).
+		Where("user_id = ? AND peer_user_id IN (?)", userID, activePeers)
 }
 
 func (r *Repo) UserFileBytes(ctx context.Context, userID uint) (int64, error) {
@@ -199,9 +211,16 @@ func (r *Repo) ListMessagesBefore(ctx context.Context, before time.Time, limit i
 }
 
 func (r *Repo) MarkRead(ctx context.Context, userID, peerUserID uint, throughMID int64) error {
-	state := model.InternalMessagingConversation{UserID: userID, PeerUserID: peerUserID}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("user_id = ? AND peer_user_id = ?", userID, peerUserID).FirstOrCreate(&state).Error; err != nil {
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "user_id"}, {Name: "peer_user_id"}}, DoNothing: true,
+		}).Create(&model.InternalMessagingConversation{UserID: userID, PeerUserID: peerUserID}).Error; err != nil {
+			return err
+		}
+		// The row lock covers both the cursor and the unread recount across devices.
+		var state model.InternalMessagingConversation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ? AND peer_user_id = ?", userID, peerUserID).First(&state).Error; err != nil {
 			return err
 		}
 		// A client may only acknowledge messages that currently belong to this
@@ -228,6 +247,14 @@ func (r *Repo) MarkRead(ctx context.Context, userID, peerUserID uint, throughMID
 			Where("user_id = ? AND peer_user_id = ?", userID, peerUserID).
 			Update("unread_count", unread).Error
 	})
+}
+
+func (r *Repo) ConversationMuted(ctx context.Context, userID, peerUserID uint) (bool, error) {
+	var muted bool
+	err := r.db.WithContext(ctx).Model(&model.InternalMessagingConversation{}).
+		Where("user_id = ? AND peer_user_id = ?", userID, peerUserID).
+		Select("muted").Scan(&muted).Error
+	return muted, err
 }
 
 func (r *Repo) SetConversationPreferences(ctx context.Context, userID, peerUserID uint, pinned, muted *bool) error {

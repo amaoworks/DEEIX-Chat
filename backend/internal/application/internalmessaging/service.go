@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"golang.org/x/sync/singleflight"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -19,6 +19,7 @@ import (
 	domainuser "github.com/DEEIX-AI/DEEIX-Chat/backend/internal/domain/user"
 	vocechat "github.com/DEEIX-AI/DEEIX-Chat/backend/internal/ports/vocechat"
 	"github.com/DEEIX-AI/DEEIX-Chat/backend/internal/repository"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -48,6 +49,7 @@ type conversationStore interface {
 	TotalUnread(context.Context, uint) (int64, error)
 	MarkRead(context.Context, uint, uint, int64) error
 	SetConversationPreferences(context.Context, uint, uint, *bool, *bool) error
+	ConversationMuted(context.Context, uint, uint) (bool, error)
 	SearchMessages(context.Context, uint, uint, string, int64, int) ([]domainmessaging.MessageIndex, error)
 	UserFileBytes(context.Context, uint) (int64, error)
 	MessageStats(context.Context) (int64, int64, error)
@@ -828,27 +830,41 @@ func (s *Service) processEvent(ctx context.Context, raw string) (string, error) 
 	if err := json.Unmarshal([]byte(raw), &message); err != nil {
 		return "", err
 	}
-	senderBinding, err := s.bindings.FindByVoceUID(ctx, message.FromUID)
-	if err != nil || senderBinding == nil {
-		return "", ErrRecipientUnavailable
+	sender, err := s.eventParticipant(ctx, message.FromUID)
+	if err != nil {
+		return "", err
 	}
-	recipientBinding, err := s.bindings.FindByVoceUID(ctx, message.Target.UID)
-	if err != nil || recipientBinding == nil {
-		return "", ErrRecipientUnavailable
-	}
-	sender, err := s.users.GetByID(ctx, senderBinding.UserID)
-	if err != nil || sender == nil || !available(*sender) {
-		return "", ErrRecipientUnavailable
-	}
-	recipient, err := s.users.GetByID(ctx, recipientBinding.UserID)
-	if err != nil || recipient == nil || !available(*recipient) {
-		return "", ErrRecipientUnavailable
+	recipient, err := s.eventParticipant(ctx, message.Target.UID)
+	if err != nil {
+		return "", err
 	}
 	if err := s.recordVoceMessage(ctx, message, *sender, *recipient, message.FromUID); err != nil {
 		s.observeIndexError(err)
 		return "", err
 	}
 	return sender.PublicID, nil
+}
+
+func (s *Service) eventParticipant(ctx context.Context, uid int64) (*domainuser.User, error) {
+	if uid <= 0 {
+		return nil, ErrEventParticipantUnavailable
+	}
+	binding, err := s.bindings.FindByVoceUID(ctx, uid)
+	if errors.Is(err, repository.ErrNotFound) || (err == nil && binding == nil) {
+		return nil, ErrEventParticipantUnavailable
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.activeEventUser(ctx, binding.UserID)
+}
+
+func (s *Service) activeEventUser(ctx context.Context, userID uint) (*domainuser.User, error) {
+	user, err := s.users.GetByID(ctx, userID)
+	if errors.Is(err, repository.ErrNotFound) || (err == nil && (user == nil || !available(*user))) {
+		return nil, ErrEventParticipantUnavailable
+	}
+	return user, err
 }
 
 // EventPresence maps VoceChat's multi-device aggregate presence events onto
@@ -890,31 +906,47 @@ func (s *Service) EventPresence(ctx context.Context, raw string) ([]PresenceUser
 	return results, nil
 }
 
+type EventNotification struct {
+	SenderName string `json:"senderName"`
+	Allowed    bool   `json:"allowed"`
+}
+
+type EventMessage struct {
+	Message      ChatMessage
+	PeerPublicID string
+	Notification *EventNotification
+}
+
 // EventMessage returns the canonical, browser-safe message state after an SSE
-// event has been persisted. FindMessage enforces that the authenticated actor
-// participates in the conversation, so an upstream MID can never be used to
-// expose another user's message.
-func (s *Service) EventMessage(ctx context.Context, actorID uint, mid int64) (ChatMessage, string, error) {
+// event has been persisted. FindMessage limits access to the conversation's participants.
+func (s *Service) EventMessage(ctx context.Context, actorID uint, mid int64, notify bool) (EventMessage, error) {
 	if s.conversations == nil || mid <= 0 {
-		return ChatMessage{}, "", ErrMessageUnavailable
+		return EventMessage{}, ErrMessageUnavailable
 	}
 	item, err := s.conversations.FindMessage(ctx, actorID, mid)
 	if err != nil || item == nil {
-		return ChatMessage{}, "", ErrMessageUnavailable
+		return EventMessage{}, ErrMessageUnavailable
 	}
-	sender, err := s.users.GetByID(ctx, item.SenderUserID)
-	if err != nil || sender == nil || !available(*sender) {
-		return ChatMessage{}, "", ErrRecipientUnavailable
+	sender, err := s.activeEventUser(ctx, item.SenderUserID)
+	if err != nil {
+		return EventMessage{}, err
 	}
-	peerID := item.SenderUserID
-	if peerID == actorID {
-		peerID = item.RecipientUserID
+	peer := sender
+	if item.SenderUserID == actorID {
+		peer, err = s.activeEventUser(ctx, item.RecipientUserID)
+		if err != nil {
+			return EventMessage{}, err
+		}
 	}
-	peer, err := s.users.GetByID(ctx, peerID)
-	if err != nil || peer == nil || !available(*peer) {
-		return ChatMessage{}, "", ErrRecipientUnavailable
+	event := EventMessage{Message: indexedToChatMessage(*item, sender.PublicID), PeerPublicID: peer.PublicID}
+	if notify && item.RecipientUserID == actorID {
+		event.Notification = &EventNotification{SenderName: displayName(*sender)}
+		if !item.Deleted && s.BrowserNotificationsAllowed() {
+			muted, err := s.conversations.ConversationMuted(ctx, actorID, sender.ID)
+			event.Notification.Allowed = err == nil && !muted
+		}
 	}
-	return indexedToChatMessage(*item, sender.PublicID), peer.PublicID, nil
+	return event, nil
 }
 
 func (s *Service) resolveChat(ctx context.Context, actorID uint, recipientPublicID string) (*domainuser.User, *domainuser.User, vocechat.Login, vocechat.Login, error) {

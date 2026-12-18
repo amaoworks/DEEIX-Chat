@@ -6,6 +6,26 @@ export function mergeMessages<T extends { id: number }>(...groups: T[][]): T[] {
   return [...byID.values()].sort((left, right) => left.id - right.id);
 }
 
+export type HistoryUpdate<T> = { message: T; includeIfMissing: boolean };
+
+export function mergeHistoryUpdates<T extends { id: number; deleted: boolean; editedAt: string }>(
+  page: T[],
+  loaded: T[],
+  updates: Iterable<HistoryUpdate<T>>,
+): T[] {
+  const byID = new Map<number, T>();
+  for (const message of [...page, ...loaded]) byID.set(message.id, message);
+  const oldestMID = page[0]?.id ?? 0;
+  for (const { message, includeIfMissing } of updates) {
+    const current = byID.get(message.id);
+    if (!current && (!includeIfMissing || message.id < oldestMID)) continue;
+    if (current?.deleted) continue;
+    if (!message.deleted && current?.editedAt && (!message.editedAt || Date.parse(current.editedAt) > Date.parse(message.editedAt))) continue;
+    byID.set(message.id, message);
+  }
+  return [...byID.values()].sort((left, right) => left.id - right.id);
+}
+
 export type SelectedConversationLiveEvent<T extends { id: number }> = {
   loaded: T[];
   incoming: T;

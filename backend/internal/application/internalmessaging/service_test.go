@@ -20,9 +20,23 @@ import (
 	"github.com/DEEIX-AI/DEEIX-Chat/backend/internal/repository"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type fakeUsers struct{ items map[uint]domainuser.User }
+
+func seedMessagingUsers(t *testing.T, db *gorm.DB, users fakeUsers) {
+	t.Helper()
+	if err := db.AutoMigrate(&model.User{}); err != nil {
+		t.Fatal(err)
+	}
+	for id, user := range users.items {
+		row := model.User{BaseModel: model.BaseModel{ID: id}, PublicID: user.PublicID, Username: user.PublicID, Status: user.Status}
+		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func (f fakeUsers) GetByID(_ context.Context, id uint) (*domainuser.User, error) {
 	item, ok := f.items[id]
@@ -388,11 +402,26 @@ func TestProcessEventAppliesEditAndDeleteReactionWithoutNewUnread(t *testing.T) 
 	if _, err = store.RecordMessage(ctx, domainmessaging.MessageIndex{MID: 10, SenderUserID: 1, RecipientUserID: 2, ContentType: "text/plain", Content: "before", SentAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	service := NewService(true, fakeUsers{items: map[uint]domainuser.User{
+	users := fakeUsers{items: map[uint]domainuser.User{
 		1: {ID: 1, PublicID: "actor", Username: "actor", Status: domainuser.StatusActive},
 		2: {ID: 2, PublicID: "target", Username: "target", Status: domainuser.StatusActive},
 		3: {ID: 3, PublicID: "other", Username: "other", Status: domainuser.StatusActive},
-	}}, store, &fakeVoce{})
+	}}
+	seedMessagingUsers(t, db, users)
+	service := NewService(true, users, store, &fakeVoce{})
+
+	first, notificationErr := service.EventMessage(ctx, 2, 10, true)
+	if notificationErr != nil || first.Notification == nil || !first.Notification.Allowed || first.Notification.SenderName != "actor" {
+		t.Fatalf("first event notification=%+v err=%v", first.Notification, notificationErr)
+	}
+	muted := true
+	if err := store.SetConversationPreferences(ctx, 2, 1, nil, &muted); err != nil {
+		t.Fatal(err)
+	}
+	mutedEvent, notificationErr := service.EventMessage(ctx, 2, 10, true)
+	if notificationErr != nil || mutedEvent.Notification == nil || mutedEvent.Notification.Allowed {
+		t.Fatalf("muted event notification=%+v err=%v", mutedEvent.Notification, notificationErr)
+	}
 
 	edit := `{"type":"chat","mid":11,"from_uid":1,"target":{"uid":2},"detail":{"type":"reaction","mid":10,"detail":{"type":"edit","content_type":"text/plain","content":"after"}}}`
 	if sender, processErr := service.ProcessEvent(ctx, edit); processErr != nil || sender != "actor" {
@@ -405,11 +434,11 @@ func TestProcessEventAppliesEditAndDeleteReactionWithoutNewUnread(t *testing.T) 
 	if unread, _ := store.TotalUnread(ctx, 2); unread != 1 {
 		t.Fatalf("edit reaction changed unread to %d", unread)
 	}
-	canonical, peerPublicID, canonicalErr := service.EventMessage(ctx, 2, 10)
-	if canonicalErr != nil || canonical.Content != "after" || canonical.FromUserPublicID != "actor" || peerPublicID != "actor" {
-		t.Fatalf("canonical edited message=%+v peer=%q err=%v", canonical, peerPublicID, canonicalErr)
+	canonical, canonicalErr := service.EventMessage(ctx, 2, 10, false)
+	if canonicalErr != nil || canonical.Message.Content != "after" || canonical.Message.FromUserPublicID != "actor" || canonical.PeerPublicID != "actor" || canonical.Notification != nil {
+		t.Fatalf("canonical edited message=%+v err=%v", canonical, canonicalErr)
 	}
-	if _, _, canonicalErr = service.EventMessage(ctx, 3, 10); !errors.Is(canonicalErr, ErrMessageUnavailable) {
+	if _, canonicalErr = service.EventMessage(ctx, 3, 10, true); !errors.Is(canonicalErr, ErrMessageUnavailable) {
 		t.Fatalf("non-participant event message error=%v", canonicalErr)
 	}
 
@@ -424,9 +453,9 @@ func TestProcessEventAppliesEditAndDeleteReactionWithoutNewUnread(t *testing.T) 
 	if unread, _ := store.TotalUnread(ctx, 2); unread != 0 {
 		t.Fatalf("delete reaction left unread=%d", unread)
 	}
-	canonical, peerPublicID, canonicalErr = service.EventMessage(ctx, 1, 10)
-	if canonicalErr != nil || !canonical.Deleted || canonical.Content != "" || peerPublicID != "target" {
-		t.Fatalf("canonical deleted message=%+v peer=%q err=%v", canonical, peerPublicID, canonicalErr)
+	canonical, canonicalErr = service.EventMessage(ctx, 1, 10, false)
+	if canonicalErr != nil || !canonical.Message.Deleted || canonical.Message.Content != "" || canonical.PeerPublicID != "target" {
+		t.Fatalf("canonical deleted message=%+v err=%v", canonical, canonicalErr)
 	}
 }
 
