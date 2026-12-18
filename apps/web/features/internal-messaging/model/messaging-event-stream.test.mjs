@@ -25,10 +25,15 @@ test("event parser handles fragmented, multiple, CRLF, and residual frames", () 
   ]);
 });
 
-test("event stream reconnects from the greatest received MID and stops cleanly", async () => {
+test("initial and reconnect history remain quiet until the stream is ready", { timeout: 1000 }, async () => {
   const encoder = new TextEncoder();
   const afterMIDs = [];
   const received = [];
+  const notifications = [];
+  const history = [
+    [{ type: "chat", mid: 5 }, { type: "chat", mid: 6 }, { type: "ready" }, { type: "chat", mid: 7 }],
+    [{ type: "chat", mid: 8 }, { type: "chat", mid: 9 }, { type: "ready" }, { type: "chat", mid: 10 }],
+  ];
   let stop = () => {};
   let resolveComplete;
   const complete = new Promise((resolve) => {
@@ -38,20 +43,22 @@ test("event stream reconnects from the greatest received MID and stops cleanly",
   stop = startMessagingEventStream({
     retryDelayMS: 5,
     openStream: async (afterMID) => {
+      const batch = history[afterMIDs.length];
       afterMIDs.push(afterMID);
-      const mid = afterMID ? 8 : 7;
       return {
         body: new ReadableStream({
           start(controller) {
-            controller.enqueue(encoder.encode(`data: {"mid":${mid}}\n\n`));
+            controller.enqueue(encoder.encode(batch.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")));
             controller.close();
           },
         }),
       };
     },
-    onEvent: (event) => {
+    onEvent: (event, live) => {
+      if (event.type !== "chat") return;
       received.push(event.mid);
-      if (event.mid === 8) {
+      if (live) notifications.push(event.mid);
+      if (event.mid === 10) {
         stop();
         resolveComplete();
       }
@@ -61,7 +68,8 @@ test("event stream reconnects from the greatest received MID and stops cleanly",
   await complete;
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(afterMIDs, [undefined, 7]);
-  assert.deepEqual(received, [7, 8]);
+  assert.deepEqual(received, [5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(notifications, [7, 10]);
 });
 
 

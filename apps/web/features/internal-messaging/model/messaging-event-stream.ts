@@ -1,15 +1,15 @@
-export type MessagingEventWithMID = { mid?: number };
+type MessagingEvent = { type?: string; mid?: number };
 
 type EventStreamResponse = {
   body?: ReadableStream<Uint8Array> | null;
 };
 
-type MessagingEventStreamOptions<Event extends MessagingEventWithMID> = {
+type MessagingEventStreamOptions<Event extends MessagingEvent> = {
   openStream: (
     afterMID: number | undefined,
     signal: AbortSignal,
   ) => Promise<EventStreamResponse>;
-  onEvent: (event: Event) => void;
+  onEvent: (event: Event, live: boolean) => void;
   onConnectionChange?: (connected: boolean) => void;
   retryDelayMS?: number;
   maxRetryDelayMS?: number;
@@ -54,7 +54,7 @@ export function messagingRetryDelay(attempt: number, base = 1500, maximum = 30_0
   return Math.round(ceiling * (0.5 + random * 0.5));
 }
 
-export function startMessagingEventStream<Event extends MessagingEventWithMID>({
+export function startMessagingEventStream<Event extends MessagingEvent>({
   openStream,
   onEvent,
   onConnectionChange,
@@ -91,11 +91,15 @@ export function startMessagingEventStream<Event extends MessagingEventWithMID>({
       connectedAt = Date.now();
       onConnectionChange?.(true);
       const decoder = new TextDecoder();
+      // VoceChat sends the initial or catch-up history before `ready` on every connection.
+      let live = false;
       const parser = createJSONEventStreamParser<Event>((event) => {
+        if (stopped) return;
         if (typeof event.mid === "number") {
           latestMID = Math.max(latestMID, event.mid);
         }
-        onEvent(event);
+        if (event.type === "ready") live = true;
+        onEvent(event, live);
       });
       while (!stopped) {
         const next = await reader.read();

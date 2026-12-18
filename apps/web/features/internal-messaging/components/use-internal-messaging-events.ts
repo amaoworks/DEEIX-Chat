@@ -25,7 +25,7 @@ export type InternalMessagingEvent = {
 export function useInternalMessagingEvents(
   enabled: boolean,
   accessToken: string,
-  onEvent: (event: InternalMessagingEvent) => void,
+  onEvent: (event: InternalMessagingEvent, live: boolean) => void,
   onConnectionChange?: (connected: boolean) => void,
 ) {
   const eventCallback = React.useRef(onEvent);
@@ -38,7 +38,7 @@ export function useInternalMessagingEvents(
     return startMessagingEventStream<InternalMessagingEvent>({
       openStream: (afterMID, signal) =>
         openInternalMessagingEvents(accessToken, afterMID, signal),
-      onEvent: (event) => eventCallback.current(event),
+      onEvent: (event, live) => eventCallback.current(event, live),
       onConnectionChange: (connected) =>
         connectionCallback.current?.(connected),
     });

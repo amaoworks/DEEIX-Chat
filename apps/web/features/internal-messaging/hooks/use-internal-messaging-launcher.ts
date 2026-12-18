@@ -27,11 +27,18 @@ export function useInternalMessagingLauncher() {
   const [loadAttempt, setLoadAttempt] = React.useState(0);
   const conversationsRef = React.useRef<InternalMessagingConversation[]>([]);
   const refreshTimerRef = React.useRef<number | null>(null);
+  const statusRequests = React.useRef({ started: 0, applied: 0 });
 
   const refreshStatus = React.useCallback(async () => {
     if (!accessToken) return;
+    const requests = statusRequests.current;
+    const request = ++requests.started;
     try {
-      setStatus(await getInternalMessagingStatus(accessToken));
+      const next = await getInternalMessagingStatus(accessToken);
+      if (request > requests.applied) {
+        requests.applied = request;
+        setStatus(next);
+      }
     } catch {
       // Keep the last configuration while the connection indicator retries.
     }
@@ -68,37 +75,38 @@ export function useInternalMessagingLauncher() {
   useInternalMessagingEvents(
     Boolean((!activated || windowLoadFailed) && status?.enabled),
     accessToken,
-    (event) => {
-      if (event.type !== "chat") return;
-      const incoming = Boolean(
-        event.fromUserPublicID && event.fromUserPublicID !== user?.publicID,
-      );
-      const reaction = event.detail?.type === "reaction";
-      if (incoming && !reaction) {
-        setStatus((current) =>
-          current ? { ...current, unreadCount: current.unreadCount + 1 } : current,
-        );
+    (event, live) => {
+      if (!live || (event.type !== "chat" && event.type !== "ready")) return;
+      if (!refreshTimerRef.current) {
+        refreshTimerRef.current = window.setTimeout(() => {
+          refreshTimerRef.current = null;
+          void refreshStatus();
+          void refreshConversations();
+        }, 150);
+      }
+      if (
+        event.type === "chat" &&
+        user?.publicID &&
+        event.fromUserPublicID &&
+        event.fromUserPublicID !== user.publicID &&
+        event.detail?.type !== "reaction"
+      ) {
         const conversation = conversationsRef.current.find(
           (item) => item.user.publicID === event.conversationPublicID,
         );
-        const notificationsEnabled = Boolean(
-          user?.publicID &&
-            window.localStorage.getItem(
-              `${NOTIFICATION_STORAGE_PREFIX}:${user.publicID}`,
-            ) === "true",
-        );
         if (
           status?.browserNotifications &&
-          notificationsEnabled &&
           conversation &&
           !conversation.muted &&
           document.visibilityState !== "visible" &&
           "Notification" in window &&
-          Notification.permission === "granted"
+          Notification.permission === "granted" &&
+          window.localStorage.getItem(`${NOTIFICATION_STORAGE_PREFIX}:${user.publicID}`) === "true"
         ) {
           new Notification(
             conversation.user.displayName || conversation.user.username || t("title"),
             {
+              tag: `internal-messaging:${user.publicID}:${conversation.user.publicID}`,
               body:
                 event.detail?.content_type === "vocechat/file"
                   ? t("notifications.file")
@@ -107,20 +115,19 @@ export function useInternalMessagingLauncher() {
           );
         }
       }
-      if (refreshTimerRef.current) return;
-      refreshTimerRef.current = window.setTimeout(() => {
-        refreshTimerRef.current = null;
-        void refreshStatus();
-        void refreshConversations();
-      }, 150);
     },
   );
 
   React.useEffect(
     () => () => {
-      if (refreshTimerRef.current) window.clearTimeout(refreshTimerRef.current);
+      const requests = statusRequests.current;
+      requests.applied = requests.started;
+      if (refreshTimerRef.current) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
     },
-    [],
+    [accessToken],
   );
 
   const open = () => setActivated(true);

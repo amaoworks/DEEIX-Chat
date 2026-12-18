@@ -84,7 +84,10 @@ export function useInternalMessagingWindow({
   const [loadingOlderMessages, setLoadingOlderMessages] = React.useState(false);
   const [hasMoreMessages, setHasMoreMessages] = React.useState(false);
   const [nextBefore, setNextBefore] = React.useState(0);
-  const [unreadByUser, setUnreadByUser] = React.useState<Record<string, number>>({});
+  const unreadByUser = React.useMemo(
+    () => Object.fromEntries(conversations.map((item) => [item.user.publicID, item.unreadCount])),
+    [conversations],
+  );
   const [totalUnread, setTotalUnread] = React.useState(initialStatus?.unreadCount || 0);
   const [messageSearchOpen, setMessageSearchOpen] = React.useState(false);
   const [messageSearchQuery, setMessageSearchQuery] = React.useState("");
@@ -131,6 +134,7 @@ export function useInternalMessagingWindow({
     controller: AbortController | null;
   }>({ sequence: 0, controller: null });
   const conversationRefreshTimerRef = React.useRef<number | null>(null);
+  const conversationRefreshQueuedRef = React.useRef(false);
   const messageRefreshTimerRef = React.useRef<number | null>(null);
   const messageCacheRef = React.useRef<Map<string, CachedConversation>>(new Map());
   const messagePrefetchRef = React.useRef<Map<string, Promise<void>>>(new Map());
@@ -208,7 +212,6 @@ export function useInternalMessagingWindow({
         .then((status) => {
           if (disposed) return;
           setEnabled(status.enabled);
-          setTotalUnread(status.unreadCount || 0);
           setMaxFileBytes(status.maxFileBytes || 20 * 1024 * 1024);
           setBrowserNotificationsAllowed(status.browserNotifications);
         })
@@ -284,7 +287,6 @@ export function useInternalMessagingWindow({
     const profiles = new Map(result.results.map((item) => [item.user.publicID, item.user]));
     setUsers((current) => current.map((item) => profiles.get(item.publicID) || item));
     setTotalUnread(result.totalUnread);
-    setUnreadByUser(Object.fromEntries(result.results.map((item) => [item.user.publicID, item.unreadCount])));
   });
   const loadConversations = conversationList.refresh;
 
@@ -306,11 +308,28 @@ export function useInternalMessagingWindow({
   const uploading = composer.outgoing.some((item) => item.status === "sending" && item.file);
 
   const scheduleConversationRefresh = React.useCallback(() => {
-    if (conversationRefreshTimerRef.current) return;
-    conversationRefreshTimerRef.current = window.setTimeout(() => {
+    if (conversationRefreshTimerRef.current !== null) {
+      conversationRefreshQueuedRef.current = true;
+      return;
+    }
+    const refresh = () => {
+      const timer = conversationRefreshTimerRef.current;
+      conversationRefreshQueuedRef.current = false;
+      void loadConversations().finally(() => {
+        if (conversationRefreshTimerRef.current !== timer) return;
+        conversationRefreshTimerRef.current = conversationRefreshQueuedRef.current
+          ? window.setTimeout(refresh, 150)
+          : null;
+      });
+    };
+    conversationRefreshTimerRef.current = window.setTimeout(refresh, 150);
+  }, [loadConversations]);
+
+  React.useEffect(() => () => {
+    if (conversationRefreshTimerRef.current !== null) {
+      window.clearTimeout(conversationRefreshTimerRef.current);
       conversationRefreshTimerRef.current = null;
-      void loadConversations();
-    }, 150);
+    }
   }, [loadConversations]);
 
   const acknowledgeVisibleMessages = useMessageReadState({
@@ -522,15 +541,16 @@ export function useInternalMessagingWindow({
   React.useEffect(
     () => () => {
       messageRequestRef.current.controller?.abort();
-      if (conversationRefreshTimerRef.current) {
-        window.clearTimeout(conversationRefreshTimerRef.current);
-      }
       if (messageRefreshTimerRef.current) window.clearTimeout(messageRefreshTimerRef.current);
     },
     [],
   );
 
-  useInternalMessagingEvents(enabled, accessToken, (event) => {
+  useInternalMessagingEvents(enabled, accessToken, (event, live) => {
+    if (event.type === "ready") {
+      scheduleConversationRefresh();
+      return;
+    }
     if (
       event.type !== "chat" &&
       event.type !== "users_state" &&
@@ -553,6 +573,7 @@ export function useInternalMessagingWindow({
     }
     const senderPublicID = event.fromUserPublicID;
     if (!senderPublicID) return;
+    if (live) scheduleConversationRefresh();
     const recipient = selectedRef.current;
     const peerPublicID = event.conversationPublicID;
     const canonical = event.message;
@@ -586,14 +607,6 @@ export function useInternalMessagingWindow({
           );
         }
       }
-      if ((!open || !selectedConversation) && incoming && !reaction) {
-        setUnreadByUser((current) => ({
-          ...current,
-          [peerPublicID]: Math.min(99, (current[peerPublicID] || 0) + 1),
-        }));
-        setTotalUnread((current) => current + 1);
-      }
-      scheduleConversationRefresh();
     } else {
       // Older servers or a transient indexing failure may omit canonical data.
       // Merge an event storm into one bounded history/conversation refresh.
@@ -609,12 +622,11 @@ export function useInternalMessagingWindow({
           if (windowOpenRef.current && currentRecipient) void loadMessages(currentRecipient.publicID);
         }, 150);
       }
-      scheduleConversationRefresh();
       return;
     }
 
     const readingConversation = open && selectedConversation && document.visibilityState === "visible" && document.hasFocus() && nearMessageBottomRef.current;
-    if (!incoming || reaction || readingConversation) return;
+    if (!live || !incoming || reaction || readingConversation) return;
 
     const previousConversation = conversations.find(
       (item) => item.user.publicID === peerPublicID,
@@ -626,12 +638,14 @@ export function useInternalMessagingWindow({
     const sender =
       previousConversation.user || users.find((item) => item.publicID === peerPublicID);
     if (
+      browserNotificationsAllowed &&
       notificationsEnabled &&
       document.visibilityState !== "visible" &&
       "Notification" in window &&
       Notification.permission === "granted"
     ) {
       new Notification(sender ? displayName(sender) : t("title"), {
+        tag: `internal-messaging:${user?.publicID}:${peerPublicID}`,
         body:
           event.detail?.content_type === "vocechat/file"
             ? t("notifications.file")
@@ -645,7 +659,6 @@ export function useInternalMessagingWindow({
       return;
     }
     if (hasConnectedRef.current) {
-      scheduleConversationRefresh();
       const recipient = selectedRef.current;
       if (recipient) {
         reconnectHistoryRef.current = true;
