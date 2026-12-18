@@ -10,6 +10,7 @@ import (
 func (r *Repo) BeginIndexRepair(ctx context.Context, actorID, peerID uint, readyAt time.Time) (uint, error) {
 	var latest int64
 	if err := r.db.WithContext(ctx).Model(&model.InternalMessagingMessage{}).
+		Where("pending_original = ?", false).
 		Where("(sender_user_id = ? AND recipient_user_id = ?) OR (sender_user_id = ? AND recipient_user_id = ?)", actorID, peerID, peerID, actorID).
 		Select("COALESCE(MAX(mid), 0)").Scan(&latest).Error; err != nil {
 		return 0, err

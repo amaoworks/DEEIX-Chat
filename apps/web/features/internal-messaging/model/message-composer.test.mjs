@@ -3,6 +3,22 @@ import { test } from "node:test";
 import { MessageComposer, shouldSendOnEnter } from "./message-composer.ts";
 import { canReadConversation } from "./message-read-state.ts";
 
+test("recalls clear matching references even in inactive conversations and preserve reply drafts", () => {
+  const store = new MessageComposer();
+  store.patch("alice", { content: "my reply", replyTo: { id: 7, content: "original" } });
+  store.patch("bob", { content: "editing", editing: { id: 8 } });
+  store.updateReference("alice", { id: 7, content: "corrected" });
+  assert.equal(store.getSnapshot().drafts.alice.replyTo.content, "corrected");
+  store.updateReference("alice", { id: 7, deleted: true });
+  assert.equal(store.getSnapshot().drafts.alice.replyTo, null);
+  assert.equal(store.getSnapshot().drafts.alice.content, "my reply");
+  assert.equal(store.getSnapshot().drafts.bob.editing.id, 8);
+  store.updateReference("bob", { id: 8, deleted: true });
+  assert.equal(store.getSnapshot().drafts.bob.editing, null);
+  assert.equal(store.getSnapshot().drafts.bob.content, "");
+  assert.equal(store.begin("alice").replyToID, undefined);
+});
+
 test("drafts and reply targets remain isolated when switching recipients", () => {
   const store = new MessageComposer();
   store.patch("alice", { content: "Only for Alice", replyTo: { id: 7 } });

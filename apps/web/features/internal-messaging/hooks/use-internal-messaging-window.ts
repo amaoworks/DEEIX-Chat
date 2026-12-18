@@ -8,6 +8,8 @@ import * as React from "react";
 import type { CachedConversation } from "@/features/internal-messaging/model/conversation-cache";
 import {
   createCachedConversation,
+  MAX_CACHED_CONVERSATIONS,
+  MAX_CACHED_MESSAGES,
   MAX_CONCURRENT_PREFETCHES,
   readConversationCache,
   writeConversationCache,
@@ -15,8 +17,10 @@ import {
 import {
   applySelectedConversationLiveEvent,
   type HistoryUpdate,
+  latestMessage,
   mergeHistoryUpdates,
   mergeMessages,
+  MessageRevisions,
 } from "@/features/internal-messaging/model/live-event-merge";
 import { loadUserPages } from "@/features/internal-messaging/model/user-pages";
 import { useInternalMessagingEvents } from "@/features/internal-messaging/components/use-internal-messaging-events";
@@ -40,6 +44,12 @@ import { useMessagingWindowLayout, } from "../components/use-messaging-window-la
 import { useConversationList } from "../components/use-conversation-list";
 import { useMessageReadState } from "../components/use-message-read-state";
 import { useMessageComposer } from "../components/use-message-composer";
+import { receivedThroughMID } from "../model/message-read-state";
+import {
+  notificationsOptedIn,
+  notificationStorageKey,
+  saveNotificationPreference,
+} from "../model/notification-preference";
 import {
   notificationButtonState,
   type NotificationPermissionState,
@@ -50,7 +60,6 @@ type PendingMessageScroll =
   | { mode: "preserve"; scrollHeight: number; scrollTop: number };
 export type MessageFocusRequest = { id: number; sequence: number };
 export type MessageScrollAnchor = { id: number; offset: number };
-const NOTIFICATION_STORAGE_PREFIX = "deeix.internal-messaging.notifications.v1";
 const MESSAGE_BOTTOM_THRESHOLD = 80;
 
 export function useInternalMessagingWindow({
@@ -140,6 +149,10 @@ export function useInternalMessagingWindow({
   const conversationRefreshQueuedRef = React.useRef(false);
   const messageRefreshTimerRef = React.useRef<number | null>(null);
   const messageCacheRef = React.useRef<Map<string, CachedConversation>>(new Map());
+  const revisions = React.useMemo(
+    () => new MessageRevisions<InternalMessagingMessage>(MAX_CACHED_CONVERSATIONS * MAX_CACHED_MESSAGES),
+    [user?.publicID],
+  );
   const messagePrefetchRef = React.useRef<Map<string, Promise<void>>>(new Map());
   selectedRef.current = selected;
   messagesRef.current = messages;
@@ -242,12 +255,19 @@ export function useInternalMessagingWindow({
     setSelected(null);
     setMessages([]);
     setPreviewMessage(null);
+    setPendingDeleteMessage(null);
   }, [enabled]);
 
   React.useEffect(() => {
-    try {
-      setNotificationsEnabled(window.localStorage.getItem(`${NOTIFICATION_STORAGE_PREFIX}:${user?.publicID}`) === "true");
-    } catch { setNotificationsEnabled(false); }
+    const accountID = user?.publicID;
+    setNotificationsEnabled(notificationsOptedIn(accountID));
+    if (!accountID) return;
+    const key = notificationStorageKey(accountID);
+    const sync = (event: StorageEvent) => {
+      if (event.key === key || event.key === null) setNotificationsEnabled(notificationsOptedIn(accountID));
+    };
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
   }, [user?.publicID]);
 
   React.useEffect(() => {
@@ -281,10 +301,6 @@ export function useInternalMessagingWindow({
     };
   }, []);
 
-  React.useEffect(() => {
-    if (!browserNotificationsAllowed) setNotificationsEnabled(false);
-  }, [browserNotificationsAllowed]);
-
   const conversationList = useConversationList(accessToken, enabled, (result) => {
     setConversations(result.results);
     const profiles = new Map(result.results.map((item) => [item.user.publicID, item.user]));
@@ -294,10 +310,11 @@ export function useInternalMessagingWindow({
   const loadConversations = conversationList.refresh;
 
   const composer = useMessageComposer(user?.publicID || "", selected?.publicID || "", accessToken,
-    (peerID, message) => {
+    (peerID, response) => {
+      const message = syncRevision(peerID, response);
       messageCacheRef.current.delete(peerID);
       if (selectedRef.current?.publicID === peerID) {
-        recordHistoryUpdate(message, !message.editedAt);
+        recordHistoryUpdate(message, !response.editedAt);
         if (windowOpenRef.current) {
           pendingMessageScrollRef.current = { mode: "bottom", behavior: "smooth" };
         } else {
@@ -307,7 +324,26 @@ export function useInternalMessagingWindow({
       }
       void loadConversations();
     });
-  const { draft, setDraft, replyTo, setReplyTo, editing, setEditing, send } = composer;
+  const { draft, setDraft, replyTo, setReplyTo, editing, setEditing, send, updateReference } = composer;
+  const syncRevision = React.useCallback((peerID: string, incoming: InternalMessagingMessage) => {
+    const message = revisions.remember(incoming);
+    if (!message.deleted && !message.editedAt && !message.lastEventMID) return message;
+    messageCacheRef.current.delete(peerID);
+    updateReference(peerID, message);
+    if (selectedRef.current?.publicID === peerID) {
+      setMessageSearchResults((items) => {
+        if (!items.some((item) => item.id === message.id)) return items;
+        return message.deleted
+          ? items.filter((item) => item.id !== message.id)
+          : items.map((item) => item.id === message.id ? latestMessage(item, message) : item);
+      });
+      if (message.deleted) {
+        setPreviewMessage((item) => item?.id === message.id ? null : item);
+        setPendingDeleteMessage((item) => item?.id === message.id ? null : item);
+      }
+    }
+    return message;
+  }, [revisions, updateReference]);
   const sending = composer.outgoing.some((item) => item.status === "sending" && !item.file);
   const uploading = composer.outgoing.some((item) => item.status === "sending" && item.file);
 
@@ -337,9 +373,11 @@ export function useInternalMessagingWindow({
   }, [loadConversations]);
 
   const acknowledgeVisibleMessages = useMessageReadState({
-    accessToken, open, enabled: enabled && !reconnectHistoryRef.current && !historyRequiredRef.current,
+    accessToken, open,
+    enabled: enabled && !previewMessage && !pendingDeleteMessage &&
+      !reconnectHistoryRef.current && !historyRequiredRef.current,
     peerID: selected?.publicID || "",
-    throughMID: messages.reduce((maximum, item) => Math.max(maximum, item.id), 0),
+    throughMID: receivedThroughMID(messages, selectedPublicID),
     unreadCount: unreadByUser[selected?.publicID || ""] || 0,
     nearBottom: nearMessageBottomRef, onRead: scheduleConversationRefresh,
   });
@@ -400,7 +438,7 @@ export function useInternalMessagingWindow({
         ) {
           return;
         }
-        const next = mergeMessages(page.results);
+        const next = mergeMessages(page.results.map((message) => syncRevision(recipientPublicID, message)));
         const previous = messagesRef.current;
         const viewport = messageViewportRef.current;
         if (before && viewport) {
@@ -421,7 +459,7 @@ export function useInternalMessagingWindow({
             if (nextMID > previousMID) setNewMessagesBelow(true);
           }
         }
-        const merged = mergeHistoryUpdates(next, before ? previous : [], updates.values());
+        const merged = mergeHistoryUpdates(next, before ? previous : [], updates.values(), page.hasMore);
         if (!before) {
           reconnectHistoryRef.current = false;
           historyRequiredRef.current = false;
@@ -446,15 +484,17 @@ export function useInternalMessagingWindow({
         }
       }
     },
-    [accessToken, t],
+    [accessToken, syncRevision, t],
   );
 
   function recordHistoryUpdate(message: InternalMessagingMessage, includeIfMissing: boolean) {
     const updates = messageRequestRef.current.updates;
     if (!updates) return;
     const previous = updates.get(message.id);
-    if (previous?.message.deleted) return;
-    updates.set(message.id, { message, includeIfMissing: includeIfMissing || Boolean(previous?.includeIfMissing) });
+    updates.set(message.id, {
+      message: latestMessage(previous?.message, message),
+      includeIfMissing: includeIfMissing || Boolean(previous?.includeIfMissing),
+    });
   }
 
   const prefetchMessages = React.useCallback(
@@ -469,7 +509,7 @@ export function useInternalMessagingWindow({
             messageCacheRef.current,
             recipient.publicID,
             createCachedConversation(
-              mergeMessages(page.results),
+              mergeMessages(page.results.map(revisions.resolve)),
               page.hasMore,
               page.nextBefore,
             ),
@@ -479,7 +519,7 @@ export function useInternalMessagingWindow({
         .finally(() => messagePrefetchRef.current.delete(recipient.publicID));
       messagePrefetchRef.current.set(recipient.publicID, request);
     },
-    [accessToken],
+    [accessToken, revisions],
   );
 
   React.useEffect(() => {
@@ -589,22 +629,23 @@ export function useInternalMessagingWindow({
     if (live) scheduleConversationRefresh();
     const recipient = selectedRef.current;
     const peerPublicID = event.conversationPublicID;
-    const canonical = event.message;
     const reaction = event.detail?.type === "reaction";
     const incoming = senderPublicID !== user?.publicID;
     const selectedConversation = Boolean(
       recipient && peerPublicID && recipient.publicID === peerPublicID,
     );
 
-    if (canonical && peerPublicID) {
+    if (event.message && peerPublicID) {
+      const canonical = syncRevision(peerPublicID, event.message);
       if (selectedConversation) {
-        const decision = applySelectedConversationLiveEvent({
-          loaded: messagesRef.current,
+        const change = {
           incoming: canonical,
           reaction,
-        });
-        recordHistoryUpdate(canonical, decision.mergedAsTail);
-        if (decision.mergedAsTail) {
+          allowEarlier: live && !hasMoreMessages,
+        };
+        const decision = applySelectedConversationLiveEvent({ loaded: messagesRef.current, ...change });
+        recordHistoryUpdate(canonical, decision.inserted);
+        if (decision.inserted) {
           if (open && nearMessageBottomRef.current && !reconnectHistoryRef.current) {
             pendingMessageScrollRef.current = { mode: "bottom", behavior: "auto" };
           } else if (incoming) {
@@ -612,13 +653,10 @@ export function useInternalMessagingWindow({
           }
         }
         setMessages((current) =>
-          applySelectedConversationLiveEvent({
-            loaded: current,
-            incoming: canonical,
-            reaction,
-          }).messages,
+          applySelectedConversationLiveEvent({ loaded: current, ...change }).messages,
         );
       }
+      if (canonical.deleted) return;
     } else {
       // Older servers or a transient indexing failure may omit canonical data.
       // Merge an event storm into one bounded history/conversation refresh.
@@ -649,6 +687,7 @@ export function useInternalMessagingWindow({
       browserNotificationsAllowed &&
       notificationsEnabled &&
       document.visibilityState !== "visible" &&
+      notificationsOptedIn(user?.publicID) &&
       "Notification" in window &&
       Notification.permission === "granted"
     ) {
@@ -693,7 +732,7 @@ export function useInternalMessagingWindow({
     };
     const cached = readConversationCache(messageCacheRef.current, next.publicID);
     setSelected(next);
-    setMessages(cached?.messages || []);
+    setMessages(cached?.messages.map(revisions.resolve) || []);
     setHasMoreMessages(cached?.hasMore || false);
     setNextBefore(cached?.nextBefore || 0);
     setLoadingMessages(false);
@@ -729,11 +768,7 @@ export function useInternalMessagingWindow({
       setNotificationPermission(permission);
       next = permission === "granted";
     }
-    setNotificationsEnabled(next);
-    window.localStorage.setItem(
-      `${NOTIFICATION_STORAGE_PREFIX}:${user.publicID}`,
-      String(next),
-    );
+    setNotificationsEnabled(saveNotificationPreference(user.publicID, next));
   };
 
   const updateConversationPreference = async (
@@ -766,7 +801,8 @@ export function useInternalMessagingWindow({
         recipientPublicID,
       );
       if (selectedRef.current?.publicID !== recipientPublicID) return;
-      setMessageSearchResults(mergeMessages(result.results));
+      setMessageSearchResults(mergeMessages(result.results.map(revisions.resolve))
+        .filter((item) => !item.deleted && item.content.toLowerCase().includes(searchQuery.toLowerCase())));
     } catch {
       if (selectedRef.current?.publicID === recipientPublicID) {
         setActionError(t("errors.search"));
@@ -816,7 +852,7 @@ export function useInternalMessagingWindow({
   }, []);
 
   React.useEffect(() => {
-    if (!open || mobileLayout || previewMessage) return;
+    if (!open || mobileLayout || previewMessage || pendingDeleteMessage) return;
     let startedOutside = false;
     const onPointerDown = (event: PointerEvent) => {
       startedOutside = false;
@@ -841,7 +877,7 @@ export function useInternalMessagingWindow({
       document.removeEventListener("click", onClick, true);
       document.removeEventListener("pointercancel", onPointerCancel, true);
     };
-  }, [minimize, mobileLayout, open, previewMessage]);
+  }, [minimize, mobileLayout, open, previewMessage, pendingDeleteMessage]);
 
   const chooseEdit = (message: InternalMessagingMessage) => {
     setEditing(message);
@@ -851,23 +887,16 @@ export function useInternalMessagingWindow({
 
   const removeMessage = async (message: InternalMessagingMessage) => {
     const recipientPublicID = selected?.publicID;
+    if (!recipientPublicID) return;
     setActionError("");
     try {
       await deleteInternalMessagingMessage(accessToken, message.id);
-      if (selectedRef.current?.publicID !== recipientPublicID) return;
-      recordHistoryUpdate({ ...message, content: "", file: undefined, deleted: true }, false);
-      setMessages((items) =>
-        mergeMessages(
-          items.map((item) =>
-            item.id === message.id
-              ? { ...item, content: "", file: undefined, deleted: true }
-              : item,
-          ),
-        ),
-      );
-      if (editing?.id === message.id) {
-        setEditing(null);
-        setDraft("");
+      const deleted = syncRevision(recipientPublicID, {
+        ...message, content: "", file: undefined, deleted: true,
+      });
+      if (selectedRef.current?.publicID === recipientPublicID) {
+        recordHistoryUpdate(deleted, false);
+        setMessages((items) => items.map((item) => item.id === message.id ? deleted : item));
       }
       void loadConversations();
     } catch {
@@ -932,7 +961,8 @@ export function useInternalMessagingWindow({
           result.id + 1,
         );
         if (selectedRef.current?.publicID !== recipientPublicID) return;
-        setMessages((current) => mergeMessages(page.results, current));
+        const rows = page.results.map((message) => syncRevision(recipientPublicID, message));
+        setMessages((current) => mergeMessages(rows, current));
       } catch {
         if (selectedRef.current?.publicID === recipientPublicID) {
           setActionError(t("errors.locate"));

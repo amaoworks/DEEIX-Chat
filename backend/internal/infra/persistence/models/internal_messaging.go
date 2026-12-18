@@ -32,6 +32,9 @@ type InternalMessagingMessage struct {
 	EditedAt        time.Time
 	LastEventMID    int64 `gorm:"column:last_event_mid;not null;default:0"`
 	MessageDeleted  bool  `gorm:"not null;default:false;index:idx_internal_messaging_messages_deleted"`
+	// A reaction can arrive before the original is indexed. Such rows have
+	// not yet contributed to a conversation preview or unread count.
+	PendingOriginal bool `gorm:"not null;default:false"`
 }
 
 func (InternalMessagingMessage) TableName() string { return "internal_messaging_messages" }

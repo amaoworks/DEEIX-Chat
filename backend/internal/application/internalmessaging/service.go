@@ -58,7 +58,7 @@ type conversationStore interface {
 	FindMessages(context.Context, uint, []int64) ([]domainmessaging.MessageIndex, error)
 	EditMessage(context.Context, uint, int64, string, string, string) error
 	DeleteMessage(context.Context, uint, int64) error
-	ApplyReaction(context.Context, uint, int64, int64, string, string, string, bool) error
+	ApplyReaction(context.Context, uint, uint, int64, int64, string, string, string, bool) error
 }
 
 type voceClient interface {
@@ -141,6 +141,7 @@ type ChatMessage struct {
 	ReplyToID        int64
 	CreatedAt        string
 	EditedAt         string
+	LastEventMID     int64
 	Deleted          bool
 	File             *ChatFile
 }
@@ -206,11 +207,7 @@ func (s *Service) Available(ctx context.Context, actorID uint) bool {
 		return false
 	}
 	actor, err := s.users.GetByID(ctx, actorID)
-	if err != nil || actor == nil || !available(*actor) {
-		return false
-	}
-	_, err = s.loginAndBind(ctx, *actor)
-	return err == nil
+	return err == nil && actor != nil && available(*actor)
 }
 
 func (s *Service) ListUsers(ctx context.Context, actorID uint, query string, page, pageSize int) (Page, error) {
@@ -407,10 +404,11 @@ func (s *Service) Edit(ctx context.Context, actorID uint, mid int64, content str
 		s.loginCache.Delete(actor.ID)
 		return ChatMessage{}, err
 	}
-	indexErr := s.conversations.ApplyReaction(ctx, actor.ID, mid, reactionMID, item.ContentType, content, item.MetadataJSON, false)
+	indexErr := s.conversations.ApplyReaction(ctx, actor.ID, item.RecipientUserID, mid, reactionMID, item.ContentType, content, item.MetadataJSON, false)
 	s.finishIndexRepair(ctx, repairID, indexErr)
 	item.Content = content
 	item.EditedAt = time.Now().UTC()
+	item.LastEventMID = reactionMID
 	return indexedToChatMessage(*item, actor.PublicID), nil
 }
 
@@ -435,7 +433,7 @@ func (s *Service) Delete(ctx context.Context, actorID uint, mid int64) error {
 		s.loginCache.Delete(actor.ID)
 		return err
 	}
-	indexErr := s.conversations.ApplyReaction(ctx, actor.ID, mid, reactionMID, item.ContentType, "", "{}", true)
+	indexErr := s.conversations.ApplyReaction(ctx, actor.ID, item.RecipientUserID, mid, reactionMID, item.ContentType, "", "{}", true)
 	s.finishIndexRepair(ctx, repairID, indexErr)
 	return nil
 }
@@ -839,6 +837,9 @@ func (s *Service) processEvent(ctx context.Context, raw string) (string, error) 
 		return "", err
 	}
 	if err := s.recordVoceMessage(ctx, message, *sender, *recipient, message.FromUID); err != nil {
+		if message.Detail.Type == "reaction" && errors.Is(err, repository.ErrNotFound) {
+			return "", ErrMessageUnavailable
+		}
 		s.observeIndexError(err)
 		return "", err
 	}
@@ -1148,7 +1149,7 @@ func (s *Service) toMessages(ctx context.Context, actorID uint, items []vocechat
 		if indexed, exists := indexedByMID[item.MID]; exists {
 			message = indexedToChatMessage(indexed, from)
 		}
-		if contentType == "vocechat/file" {
+		if contentType == "vocechat/file" && !message.Deleted {
 			if message.File == nil {
 				metadata := fileMetadataFromVoce(item)
 				message.Content = ""
@@ -1165,11 +1166,8 @@ func (s *Service) toMessages(ctx context.Context, actorID uint, items []vocechat
 		if item.Detail.Type != "reaction" || item.Detail.MID <= 0 {
 			continue
 		}
-		if indexed, exists := indexedByMID[item.Detail.MID]; exists && (indexed.Deleted || indexed.LastEventMID >= item.MID) {
-			continue
-		}
 		original, ok := byMID[item.Detail.MID]
-		if !ok {
+		if !ok || original.Deleted || original.LastEventMID >= item.MID {
 			continue
 		}
 		switch item.Detail.Reaction.Type {
@@ -1179,10 +1177,12 @@ func (s *Service) toMessages(ctx context.Context, actorID uint, items []vocechat
 				original.ContentType = item.Detail.Reaction.ContentType
 			}
 			original.EditedAt = item.CreatedAtRFC3339()
+			original.LastEventMID = item.MID
 		case "delete":
 			original.Content = ""
 			original.File = nil
 			original.Deleted = true
+			original.LastEventMID = item.MID
 		}
 		byMID[item.Detail.MID] = original
 	}
@@ -1209,7 +1209,10 @@ func (s *Service) recordVoceMessage(ctx context.Context, item vocechat.Message, 
 		metadata, _ := json.Marshal(item.Detail.Reaction.Properties)
 		switch item.Detail.Reaction.Type {
 		case "edit", "delete":
-			return s.conversations.ApplyReaction(ctx, sender.ID, item.Detail.MID, item.MID, contentType, item.Detail.Reaction.Content, string(metadata), item.Detail.Reaction.Type == "delete")
+			if item.Detail.MID <= 0 || item.Detail.MID >= item.MID {
+				return nil
+			}
+			return s.conversations.ApplyReaction(ctx, sender.ID, recipient.ID, item.Detail.MID, item.MID, contentType, item.Detail.Reaction.Content, string(metadata), item.Detail.Reaction.Type == "delete")
 		}
 		return nil
 	}
@@ -1241,7 +1244,7 @@ func (s *Service) recordVoceMessages(ctx context.Context, items []vocechat.Messa
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].MID < ordered[j].MID })
 	for _, item := range ordered {
 		if item.Detail.Type == "reaction" {
-			if err := s.recordVoceMessage(ctx, item, first, second, firstVoceUID); err != nil {
+			if err := s.recordVoceMessage(ctx, item, first, second, firstVoceUID); err != nil && !errors.Is(err, repository.ErrNotFound) {
 				return err
 			}
 		}
@@ -1298,7 +1301,7 @@ func indexedToChatMessage(item domainmessaging.MessageIndex, senderPublicID stri
 	message := ChatMessage{
 		ID: item.MID, FromUserPublicID: senderPublicID, ContentType: item.ContentType,
 		Content: item.Content, ReplyToID: item.ReplyToMID, CreatedAt: createdAt,
-		EditedAt: editedAt, Deleted: item.Deleted,
+		EditedAt: editedAt, LastEventMID: item.LastEventMID, Deleted: item.Deleted,
 	}
 	if item.ContentType == "vocechat/file" && !item.Deleted {
 		var metadata indexedFileMetadata

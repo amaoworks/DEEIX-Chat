@@ -15,6 +15,7 @@ export type InternalMessagingMessage = {
   replyToID: number;
   createdAt: string;
   editedAt: string;
+  lastEventMID?: number;
   deleted: boolean;
   file?: InternalMessagingFile;
 };

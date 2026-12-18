@@ -51,6 +51,15 @@ export class MessageComposer {
       [peerID]: { ...(this.snapshot.drafts[peerID] || EMPTY_DRAFT), ...patch },
     } });
   }
+  updateReference(peerID: string, message: InternalMessagingMessage) {
+    const draft = this.snapshot.drafts[peerID];
+    if (draft?.replyTo?.id === message.id) {
+      this.patch(peerID, { replyTo: message.deleted ? null : message });
+    }
+    if (draft?.editing?.id === message.id && message.deleted) {
+      this.patch(peerID, { editing: null, content: "" });
+    }
+  }
   begin(peerID: string, file?: File) {
     const draft = this.snapshot.drafts[peerID] || EMPTY_DRAFT;
     const content = draft.content.trim();

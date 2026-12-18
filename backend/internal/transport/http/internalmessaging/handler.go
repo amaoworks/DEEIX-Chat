@@ -64,6 +64,7 @@ type messageResponse struct {
 	ReplyToID        int64         `json:"replyToID"`
 	CreatedAt        string        `json:"createdAt"`
 	EditedAt         string        `json:"editedAt"`
+	LastEventMID     int64         `json:"lastEventMID,omitempty"`
 	Deleted          bool          `json:"deleted"`
 	File             *fileResponse `json:"file,omitempty"`
 }
@@ -435,10 +436,10 @@ func (h *Handler) enrichEventLine(ctx context.Context, actorID uint, line string
 		return line
 	}
 	publicID, err := h.service.ProcessEvent(ctx, raw)
-	// Advance past an unavailable participant without forwarding their payload.
+	// Skip unavailable participants or invalid reaction targets without forwarding their payload.
 	// Other processing errors still close the stream so the event can be retried.
 	skipped := "data: {\"type\":\"cursor\",\"mid\":" + strconv.FormatInt(header.MID, 10) + "}\n"
-	if errors.Is(err, app.ErrEventParticipantUnavailable) {
+	if errors.Is(err, app.ErrEventParticipantUnavailable) || errors.Is(err, app.ErrMessageUnavailable) {
 		return skipped
 	}
 	if err != nil || publicID == "" {
@@ -543,7 +544,11 @@ func toMessageResponses(items []app.ChatMessage) []messageResponse {
 	return results
 }
 func toMessageResponse(item app.ChatMessage) messageResponse {
-	result := messageResponse{ID: item.ID, FromUserPublicID: item.FromUserPublicID, ContentType: item.ContentType, Content: item.Content, ReplyToID: item.ReplyToID, CreatedAt: item.CreatedAt, EditedAt: item.EditedAt, Deleted: item.Deleted}
+	result := messageResponse{
+		ID: item.ID, FromUserPublicID: item.FromUserPublicID, ContentType: item.ContentType,
+		Content: item.Content, ReplyToID: item.ReplyToID, CreatedAt: item.CreatedAt,
+		EditedAt: item.EditedAt, LastEventMID: item.LastEventMID, Deleted: item.Deleted,
+	}
 	if item.File != nil {
 		result.File = &fileResponse{Name: item.File.Name, ContentType: item.File.ContentType, Size: item.File.Size, Image: item.File.Image, Width: item.File.Width, Height: item.File.Height}
 	}

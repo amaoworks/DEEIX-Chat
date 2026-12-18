@@ -2,16 +2,48 @@ package internalmessaging
 
 import (
 	"context"
+	"errors"
+	"time"
+
 	model "github.com/DEEIX-AI/DEEIX-Chat/backend/internal/infra/persistence/models"
+	"github.com/DEEIX-AI/DEEIX-Chat/backend/internal/repository"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ApplyReaction is monotonic across SSE replay, API responses, repair workers,
 // and application instances. Old edits never overwrite a newer edit or deletion.
-func (r *Repo) ApplyReaction(ctx context.Context, senderID uint, mid, eventMID int64, contentType, content, metadata string, deleted bool) error {
+func (r *Repo) ApplyReaction(ctx context.Context, senderID, recipientID uint, mid, eventMID int64, contentType, content, metadata string, deleted bool) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var item model.InternalMessagingMessage
-		if err := tx.Where("mid = ? AND sender_user_id = ?", mid, senderID).First(&item).Error; err != nil {
+		find := func() error {
+			return tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("mid = ? AND sender_user_id = ? AND recipient_user_id = ?", mid, senderID, recipientID).First(&item).Error
+		}
+		err := find()
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// History and SSE may deliver the reaction on a different page from
+			// the original. Persist the change before advancing the stream.
+			pending := model.InternalMessagingMessage{
+				MID: mid, SenderUserID: senderID, RecipientUserID: recipientID,
+				PendingOriginal: true, LastEventMID: eventMID, EditedAt: time.Now().UTC(),
+				ContentType: contentType, Content: content, MetadataJSON: metadata, MessageDeleted: deleted,
+			}
+			if deleted {
+				pending.Content, pending.MetadataJSON = "", "{}"
+			}
+			result := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "mid"}}, DoNothing: true}).Create(&pending)
+			if result.Error != nil || result.RowsAffected > 0 {
+				return result.Error
+			}
+			// Another transaction inserted the original or a competing reaction.
+			err = find()
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				// The MID is reserved by a different pair or a soft-deleted row.
+				return repository.ErrNotFound
+			}
+		}
+		if err != nil {
 			return err
 		}
 		if item.MessageDeleted || item.LastEventMID >= eventMID {
@@ -28,7 +60,7 @@ func (r *Repo) ApplyReaction(ctx context.Context, senderID uint, mid, eventMID i
 		if result.Error != nil {
 			return result.Error
 		}
-		if result.RowsAffected == 0 {
+		if result.RowsAffected == 0 || item.PendingOriginal {
 			return nil
 		}
 		if deleted {

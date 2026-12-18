@@ -84,10 +84,16 @@ func (r *Repo) recordMessage(tx *gorm.DB, item domainmessaging.MessageIndex) (bo
 		ReplyToMID:      item.ReplyToMID,
 		SentAt:          item.SentAt,
 	}
+	// Only the first matching original can complete a pending reaction. Keep
+	// the newer content/deletion and use it for the conversation update.
 	result := tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "mid"}},
-		DoNothing: true,
-	}).Create(&entity)
+		DoUpdates: clause.AssignmentColumns([]string{"pending_original", "sent_at", "reply_to_mid"}),
+		Where: clause.Where{Exprs: []clause.Expression{gorm.Expr(
+			"internal_messaging_messages.pending_original = ? AND internal_messaging_messages.sender_user_id = ? AND internal_messaging_messages.recipient_user_id = ?",
+			true, item.SenderUserID, item.RecipientUserID,
+		)}},
+	}, clause.Returning{Columns: []clause.Column{{Name: "content"}, {Name: "content_type"}, {Name: "message_deleted"}}}).Create(&entity)
 	if result.Error != nil {
 		return false, result.Error
 	}
@@ -97,18 +103,21 @@ func (r *Repo) recordMessage(tx *gorm.DB, item domainmessaging.MessageIndex) (bo
 		// without advancing conversations or unread counts a second time.
 		if item.MetadataJSON != "" {
 			err := tx.Model(&model.InternalMessagingMessage{}).
-				Where("mid = ? AND (metadata_json = '' OR metadata_json = '{}')", item.MID).
+				Where("mid = ? AND message_deleted = ? AND last_event_mid = 0 AND (metadata_json = '' OR metadata_json = '{}')", item.MID, false).
 				Updates(map[string]any{"metadata_json": item.MetadataJSON, "file_size": item.FileSize}).Error
 			return false, err
 		}
 		return false, nil
 	}
 
-	preview := messagePreview(item.Content, item.ContentType)
+	preview := messagePreview(entity.Content, entity.ContentType)
+	if entity.MessageDeleted {
+		preview = "[消息已撤回]"
+	}
 	if err := r.advanceConversation(tx, item.SenderUserID, item.RecipientUserID, item.MID, preview, item.SentAt, false); err != nil {
 		return false, err
 	}
-	if err := r.advanceConversation(tx, item.RecipientUserID, item.SenderUserID, item.MID, preview, item.SentAt, true); err != nil {
+	if err := r.advanceConversation(tx, item.RecipientUserID, item.SenderUserID, item.MID, preview, item.SentAt, !entity.MessageDeleted); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -199,7 +208,7 @@ func (r *Repo) ListMessagesBefore(ctx context.Context, before time.Time, limit i
 	}
 	var rows []model.InternalMessagingMessage
 	if err := r.db.WithContext(ctx).
-		Where("sent_at < ? AND message_deleted = ?", before, false).
+		Where("sent_at < ? AND message_deleted = ? AND pending_original = ?", before, false, false).
 		Order("sent_at ASC").Limit(limit).Find(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -239,7 +248,7 @@ func (r *Repo) MarkRead(ctx context.Context, userID, peerUserID uint, throughMID
 		}
 		var unread int64
 		if err := tx.Model(&model.InternalMessagingMessage{}).
-			Where("sender_user_id = ? AND recipient_user_id = ? AND mid > ? AND message_deleted = ?", peerUserID, userID, throughMID, false).
+			Where("sender_user_id = ? AND recipient_user_id = ? AND mid > ? AND message_deleted = ? AND pending_original = ?", peerUserID, userID, throughMID, false, false).
 			Count(&unread).Error; err != nil {
 			return err
 		}
@@ -281,7 +290,7 @@ func (r *Repo) SetConversationPreferences(ctx context.Context, userID, peerUserI
 
 func (r *Repo) SearchMessages(ctx context.Context, userID, peerUserID uint, query string, beforeMID int64, limit int) ([]domainmessaging.MessageIndex, error) {
 	db := r.db.WithContext(ctx).Model(&model.InternalMessagingMessage{}).
-		Where("(sender_user_id = ? OR recipient_user_id = ?) AND message_deleted = ?", userID, userID, false)
+		Where("(sender_user_id = ? OR recipient_user_id = ?) AND message_deleted = ? AND pending_original = ?", userID, userID, false, false)
 	if peerUserID != 0 {
 		db = db.Where("((sender_user_id = ? AND recipient_user_id = ?) OR (sender_user_id = ? AND recipient_user_id = ?))", userID, peerUserID, peerUserID, userID)
 	}

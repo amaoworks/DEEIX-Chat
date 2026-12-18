@@ -176,6 +176,65 @@ func (f *fakeVoce) Events(context.Context, string, string, int64) (*http.Respons
 	return nil, errors.New("not used")
 }
 
+func TestAvailabilityDoesNotRequireVoceChatLogin(t *testing.T) {
+	store, users, upstream := repairFixture(t)
+	ctx := context.Background()
+	service := NewService(true, users, store, upstream)
+	if !service.Available(ctx, 1) || upstream.logins != 0 {
+		t.Fatal("status must not depend on upstream login or provisioning")
+	}
+	users.items[2] = domainuser.User{ID: 2, Status: domainuser.StatusSuspended}
+	if service.Available(ctx, 2) || service.Available(ctx, 3) {
+		t.Fatal("inactive or missing user gained access")
+	}
+	service.SetPolicyProvider(func() Policy { return Policy{Enabled: false} })
+	if service.Available(ctx, 1) {
+		t.Fatal("administrator disable was ignored")
+	}
+}
+
+func TestReactionBeforeOriginalAllowsLaterEventsAndSurvivesHistory(t *testing.T) {
+	store, users, upstream := repairFixture(t)
+	ctx := context.Background()
+	service := NewService(true, users, store, upstream)
+	for _, user := range users.items {
+		if err := store.Upsert(ctx, domainmessaging.Binding{UserID: user.ID, UserPublicID: user.PublicID, VoceUID: int64(user.ID), SyncedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, raw := range []string{
+		`{"type":"chat","mid":21,"from_uid":1,"target":{"uid":2},"detail":{"type":"reaction","mid":3,"detail":{"type":"delete"}}}`,
+		`{"type":"chat","mid":22,"from_uid":1,"target":{"uid":2},"detail":{"type":"normal","content":"later"}}`,
+	} {
+		if sender, err := service.ProcessEvent(ctx, raw); err != nil || sender != "actor" {
+			t.Fatalf("event processing stopped: sender=%q err=%v", sender, err)
+		}
+	}
+	event, err := service.EventMessage(ctx, 2, 3, false)
+	if err != nil || !event.Message.Deleted || event.Message.Content != "" || event.Notification != nil {
+		t.Fatalf("expected a canonical recall: %+v err=%v", event, err)
+	}
+	original := repairMessage(3)
+	original.Detail.ContentType = "vocechat/file"
+	original.Detail.Content = "old-file-path"
+	upstream.history = []vocechat.Message{original}
+	restarted := NewService(true, users, store, upstream)
+	page, err := restarted.History(ctx, 2, "actor", 4)
+	if err != nil || len(page.Results) != 1 || !page.Results[0].Deleted || page.Results[0].File != nil || page.Results[0].Content != "" {
+		t.Fatalf("history restored a recalled file: %+v err=%v", page, err)
+	}
+	if count := restarted.UnreadCount(ctx, 2); count != 1 {
+		t.Fatalf("only the later message should be unread, got %d", count)
+	}
+	wrongSender := `{"type":"chat","mid":23,"from_uid":2,"target":{"uid":1},"detail":{"type":"reaction","mid":22,"detail":{"type":"delete"}}}`
+	if _, err := restarted.ProcessEvent(ctx, wrongSender); !errors.Is(err, ErrMessageUnavailable) {
+		t.Fatalf("invalid target must be skipped without forwarding: %v", err)
+	}
+	if latest, err := store.FindMessage(ctx, 1, 22); err != nil || latest.Deleted || latest.Content != "later" {
+		t.Fatalf("mismatched reaction modified the message: %+v err=%v", latest, err)
+	}
+}
+
 func TestSendProvisionsBothUsersAndUsesTargetVoceUID(t *testing.T) {
 	users := fakeUsers{items: map[uint]domainuser.User{1: {ID: 1, PublicID: "actor", Username: "actor", Status: domainuser.StatusActive}, 2: {ID: 2, PublicID: "target", Username: "target", Status: domainuser.StatusActive}}}
 	bindings := &fakeBindings{items: map[uint]domainmessaging.Binding{}}
@@ -435,7 +494,7 @@ func TestProcessEventAppliesEditAndDeleteReactionWithoutNewUnread(t *testing.T) 
 		t.Fatalf("edit reaction changed unread to %d", unread)
 	}
 	canonical, canonicalErr := service.EventMessage(ctx, 2, 10, false)
-	if canonicalErr != nil || canonical.Message.Content != "after" || canonical.Message.FromUserPublicID != "actor" || canonical.PeerPublicID != "actor" || canonical.Notification != nil {
+	if canonicalErr != nil || canonical.Message.Content != "after" || canonical.Message.LastEventMID != 11 || canonical.Message.FromUserPublicID != "actor" || canonical.PeerPublicID != "actor" || canonical.Notification != nil {
 		t.Fatalf("canonical edited message=%+v err=%v", canonical, canonicalErr)
 	}
 	if _, canonicalErr = service.EventMessage(ctx, 3, 10, true); !errors.Is(canonicalErr, ErrMessageUnavailable) {

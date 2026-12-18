@@ -46,6 +46,10 @@ export function useMessageComposer(
     setDraft: (content: string) => store.patch(peerID, { content }),
     setReplyTo: (replyTo: InternalMessagingMessage | null) => store.patch(peerID, { replyTo }),
     setEditing: (editing: InternalMessagingMessage | null) => store.patch(peerID, { editing }),
+    updateReference: React.useCallback(
+      (peer: string, message: InternalMessagingMessage) => store.updateReference(peer, message),
+      [store],
+    ),
     outgoing: snapshot.outgoing.filter((item) => item.peerID === peerID),
     send: () => deliver(store.begin(peerID)),
     upload: (file: File) => deliver(store.begin(peerID, file)),

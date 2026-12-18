@@ -15,9 +15,8 @@ import type {
   InternalMessagingStatus,
 } from "@/shared/api/internal-messaging-types";
 import { useAuthSession } from "@/shared/auth/auth-session-context";
+import { notificationsOptedIn } from "../model/notification-preference";
 
-
-const NOTIFICATION_STORAGE_PREFIX = "deeix.internal-messaging.notifications.v1";
 export function useInternalMessagingLauncher() {
   const t = useTranslations("internalMessaging");
   const { accessToken, user } = useAuthSession();
@@ -101,7 +100,7 @@ export function useInternalMessagingLauncher() {
           document.visibilityState !== "visible" &&
           "Notification" in window &&
           Notification.permission === "granted" &&
-          window.localStorage.getItem(`${NOTIFICATION_STORAGE_PREFIX}:${user.publicID}`) === "true"
+          notificationsOptedIn(user.publicID)
         ) {
           new Notification(
             event.notification?.senderName || conversation?.user.displayName || conversation?.user.username || t("title"),
